@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="hu">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>BMW E92 Live - vLinker BM+</title>
+  <style>
+    :root {
+      --bg: #0f1115;
+      --card: #1a1d24;
+      --accent: #0066b1;
+      --accent-hover: #007ad3;
+      --danger: #d9383a;
+      --text: #f0f3f7;
+      --muted: #8c96a6;
+    }
+    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body {
+      margin: 0; padding: 16px;
+      background: var(--bg); color: var(--text);
+      display: flex; flex-direction: column; min-height: 100vh;
+    }
+    header {
+      display: flex; justify-content: space-between; align-items: center;
+      margin-bottom: 16px;
+    }
+    h1 { font-size: 1.15rem; margin: 0; letter-spacing: 0.3px; }
+    .status {
+      font-size: 0.8rem; padding: 4px 10px; border-radius: 12px;
+      background: #2a2f3a; color: var(--muted);
+    }
+    .status.connected { background: #143d25; color: #4ade80; }
+    .grid {
+      display: grid; grid-template-columns: 1fr; gap: 12px;
+      margin-bottom: 16px;
+    }
+    .card {
+      background: var(--card); border-radius: 14px; padding: 18px;
+      border: 1px solid #262b36;
+      display: flex; justify-content: space-between; align-items: baseline;
+    }
+    .label { font-size: 0.9rem; color: var(--muted); }
+    .value-wrap { text-align: right; }
+    .value { font-size: 2.3rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+    .unit { font-size: 0.95rem; color: var(--muted); margin-left: 4px; }
+    .controls { display: flex; gap: 10px; margin-bottom: 14px; }
+    button {
+      flex: 1; padding: 14px; font-size: 1rem; font-weight: 600;
+      border: none; border-radius: 12px; color: #fff; cursor: pointer;
+    }
+    #btnConnect { background: var(--accent); }
+    #btnConnect:active { background: var(--accent-hover); }
+    #btnDisconnect { background: var(--danger); display: none; }
+    #log {
+      flex: 1; background: #090a0d; border: 1px solid #222630;
+      border-radius: 10px; padding: 10px; font-family: monospace;
+      font-size: 0.72rem; color: #9aa5b4; overflow-y: auto;
+      max-height: 180px; white-space: pre-wrap;
+    }
+  </style>
+</head>
+<body>
+
+  <header>
+    <h1>BMW E92 • vLinker BM+</h1>
+    <div id="status" class="status">Nincs csatlakozva</div>
+  </header>
+
+  <div class="controls">
+    <button id="btnConnect">Csatlakozás</button>
+    <button id="btnDisconnect">Lecsatlakozás</button>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <div class="label">Fordulatszám (RPM)</div>
+      <div class="value-wrap">
+        <span id="valRpm" class="value">--</span>
+        <span class="unit">rpm</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="label">Hűtővíz hőmérséklet</div>
+      <div class="value-wrap">
+        <span id="valCoolant" class="value">--</span>
+        <span class="unit">°C</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="label">Feszültség</div>
+      <div class="value-wrap">
+        <span id="valVolt" class="value">--</span>
+        <span class="unit">V</span>
+      </div>
+    </div>
+  </div>
+
+  <div id="log">Készen áll. Nyomd meg a Csatlakozás gombot!</div>
+
+<script>
+  const UUID_PROFILES = [
+    { service: '000018f0-0000-1000-8000-00805f9b34fb', notify: '00002af0-0000-1000-8000-00805f9b34fb', write: '00002af1-0000-1000-8000-00805f9b34fb' },
+    { service: '0000fff0-0000-1000-8000-00805f9b34fb', notify: '0000fff1-0000-1000-8000-00805f9b34fb', write: '0000fff2-0000-1000-8000-00805f9b34fb' }
+  ];
+
+  let device = null;
+  let writeChar = null;
+  let notifyChar = null;
+  let rxBuffer = '';
+  let polling = false;
+  let pendingResolve = null;
+
+  const statusEl = document.getElementById('status');
+  const logEl = document.getElementById('log');
+  const btnConnect = document.getElementById('btnConnect');
+  const btnDisconnect = document.getElementById('btnDisconnect');
+  const valRpm = document.getElementById('valRpm');
+  const valCoolant = document.getElementById('valCoolant');
+  const valVolt = document.getElementById('valVolt');
+
+  function log(msg) {
+    const time = new Date().toLocaleTimeString('hu-HU');
+    logEl.textContent += `\n[${time}] ${msg}`;
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+
+  function setStatus(text, connected = false) {
+    statusEl.textContent = text;
+    statusEl.className = 'status' + (connected ? ' connected' : '');
+  }
+
+  function onNotify(event) {
+    const chunk = new TextDecoder().decode(event.target.value);
+    rxBuffer += chunk;
+    if (rxBuffer.includes('>')) {
+      const response = rxBuffer.replace(/>/g, '').trim();
+      rxBuffer = '';
+      if (pendingResolve) {
+        const res = pendingResolve;
+        pendingResolve = null;
+        res(response);
+      }
+    }
+  }
+
+  async function sendCmd(cmd, timeoutMs = 2500) {
+    if (!writeChar) throw new Error('Nincs írási csatorna');
+    rxBuffer = '';
+    const data = new TextEncoder().encode(cmd + '\r');
+    return new Promise(async (resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (pendingResolve) {
+          pendingResolve = null;
+          resolve(''); // Timeoutnál ne álljon le a ciklus
+        }
+      }, timeoutMs);
+
+      pendingResolve = (res) => {
+        clearTimeout(timer);
+        resolve(res);
+      };
+
+      try {
+        if (writeChar.properties.writeWithoutResponse) {
+          await writeChar.writeValueWithoutResponse(data);
+        } else {
+          await writeChar.writeValue(data);
+        }
+      } catch (e) {
+        clearTimeout(timer);
+        pendingResolve = null;
+        reject(e);
+      }
+    });
+  }
+
+  async function connect() {
+    if (!navigator.bluetooth) {
+      log('HIBA: A böngésző nem támogatja a Web Bluetooth-t. Használd a Bluefy appot iPhone-on!');
+      return;
+    }
+
+    try {
+      log('Eszköz keresése...');
+      device = await navigator.bluetooth.requestDevice({
+        acceptAllDevices: true,
+        optionalServices: UUID_PROFILES.map(p => p.service)
+      });
+
+      device.addEventListener('gattserverdisconnected', onDisconnected);
+      log(`Csatlakozás: ${device.name || 'Névtelen eszköz'}`);
+      const server = await device.gatt.connect();
+
+      let matched = false;
+      for (const profile of UUID_PROFILES) {
+        try {
+          const service = await server.getPrimaryService(profile.service);
+          notifyChar = await service.getCharacteristic(profile.notify);
+          writeChar = await service.getCharacteristic(profile.write);
+          await notifyChar.startNotifications();
+          notifyChar.addEventListener('characteristicvaluechanged', onNotify);
+          log(`Csatorna OK: ${profile.service.slice(4, 8).toUpperCase()}`);
+          matched = true;
+          break;
+        } catch (_) {}
+      }
+
+      if (!matched) {
+        throw new Error('Nem található kompatibilis vLinker BLE szolgáltatás (18F0/FFF0).');
+      }
+
+      setStatus('Inicializálás...', true);
+      btnConnect.style.display = 'none';
+      btnDisconnect.style.display = 'block';
+
+      await initOBD();
+      setStatus('Csatlakozva', true);
+      polling = true;
+      pollLoop();
+
+    } catch (err) {
+      log('HIBA: ' + err.message);
+      setStatus('Hiba', false);
+    }
+  }
+
+  async function initOBD() {
+    const cmds = ['ATZ', 'ATE0', 'ATL0', 'ATS0', 'ATH0', 'ATSP0'];
+    for (const c of cmds) {
+      const res = await sendCmd(c, 3000);
+      log(`${c} -> ${res.replace(/\s+/g, ' ')}`);
+    }
+  }
+
+  function parseBytes(resp) {
+    const clean = resp.replace(/\s+/g, '').toUpperCase();
+    return clean;
+  }
+
+  async function pollLoop() {
+    while (polling && device && device.gatt.connected) {
+      try {
+        // 1. Fordulatszám (010C)
+        const rpmRes = parseBytes(await sendCmd('010C'));
+        const rpmIdx = rpmRes.indexOf('410C');
+        if (rpmIdx !== -1 && rpmRes.length >= rpmIdx + 8) {
+          const a = parseInt(rpmRes.substr(rpmIdx + 4, 2), 16);
+          const b = parseInt(rpmRes.substr(rpmIdx + 6, 2), 16);
+          valRpm.textContent = Math.round(((a * 256) + b) / 4);
+        }
+
+        // 2. Hűtővíz (0105)
+        const tempRes = parseBytes(await sendCmd('0105'));
+        const tempIdx = tempRes.indexOf('4105');
+        if (tempIdx !== -1 && tempRes.length >= tempIdx + 6) {
+          const a = parseInt(tempRes.substr(tempIdx + 4, 2), 16);
+          valCoolant.textContent = a - 40;
+        }
+
+        // 3. Feszültség (ATRV)
+        const voltRes = await sendCmd('ATRV');
+        const vMatch = voltRes.match(/(\d+\.\d+)/);
+        if (vMatch) {
+          valVolt.textContent = vMatch[1];
+        }
+      } catch (e) {
+        log('Olvasási hiba: ' + e.message);
+        break;
+      }
+      await new Promise(r => setTimeout(r, 250));
+    }
+  }
+
+  function onDisconnected() {
+    polling = false;
+    setStatus('Lecsatlakozva', false);
+    btnConnect.style.display = 'block';
+    btnDisconnect.style.display = 'none';
+    log('Kapcsolat bontva.');
+  }
+
+  function disconnect() {
+    polling = false;
+    if (device && device.gatt.connected) {
+      device.gatt.disconnect();
+    }
+  }
+
+  btnConnect.addEventListener('click', connect);
+  btnDisconnect.addEventListener('click', disconnect);
+</script>
+</body>
+</html>
